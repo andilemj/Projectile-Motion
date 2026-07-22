@@ -1,0 +1,15 @@
+# Virtual environments
+venv/
+
+# Build artifacts
+build/
+dist/
+__pycache__/
+*.pyc
+
+# Replit / editor metadata
+.cache/
+.config/
+.upm/
+.vs/
+replit_zip_error_log.txt
