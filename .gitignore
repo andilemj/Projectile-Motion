@@ -13,3 +13,7 @@ __pycache__/
 .upm/
 .vs/
 replit_zip_error_log.txt
+
+# macOS metadata
+.DS_Store
+._*
