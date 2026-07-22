@@ -1,12 +1,11 @@
 [tool.poetry]
-name = "repl_python3_Projectile-Motion"
+name = "projectile-motion"
 version = "0.1.0"
-description = ""
-authors = ["Your Name <you@example.com>"]
+description = "Tkinter app that visualizes projectile motion"
+authors = ["Andile Mjwara <andilemjwara@gmail.com>"]
 
 [tool.poetry.dependencies]
 python = "^3.8"
-tk = "^0.1.0"
 
 [tool.poetry.dev-dependencies]
 

@@ -10,7 +10,7 @@ class ProjectileApp:
         self.root.geometry("1000x600")
         self.root.title("Projectile Motion")
         self.root.configure(background="White")
-        self.root.state('zoomed')
+        self.maximize_window()
         
         # Configure the root window grid to center content
         self.root.grid_rowconfigure(0, weight=1)
@@ -36,8 +36,18 @@ class ProjectileApp:
         self.text4 = StringVar()  # For max height
         self.text5 = StringVar()  # For time taken
 
+        # Handle to the pending animation callback so it can be cancelled
+        self.animation_after_id = None
+
         # Setup all UI components
         self.setup_ui()
+
+    def maximize_window(self):
+        """Maximize the window in a cross-platform way ('zoomed' is Windows-only)."""
+        try:
+            self.root.state('zoomed')
+        except tk.TclError:
+            self.root.geometry(f"{self.root.winfo_screenwidth()}x{self.root.winfo_screenheight()}")
 
     def setup_ui(self):
         """Sets up all UI components (inputs, canvas, sliders, etc.)."""
@@ -134,19 +144,25 @@ class ProjectileApp:
     def setup_sliders(self):
         """Define sliders for velocity, angle, and gravity within the slider frame."""
         # Velocity Slider
-        self.scalev = Scale(self.slider_frame, from_=1, to=2000, length=300, bg='#C0C0C0', command=self.vScale, orient=tk.HORIZONTAL)
+        self.scalev = Scale(self.slider_frame, from_=1, to=2000, length=300, bg='#C0C0C0', orient=tk.HORIZONTAL)
+        self.scalev.set(float(self.velocity.get()))
+        self.scalev.config(command=self.vScale)
         self.scalev.grid(row=0, column=0, pady=10)
         scalev_label = Label(self.slider_frame, text="Initial Velocity:", bg="#C0C0C0")
         scalev_label.grid(row=0, column=1)
 
         # Angle Slider
-        self.scaleT = Scale(self.slider_frame, from_=1, to=89, length=300, bg='#C0C0C0', command=self.TScale, orient=tk.HORIZONTAL)
+        self.scaleT = Scale(self.slider_frame, from_=1, to=89, length=300, bg='#C0C0C0', orient=tk.HORIZONTAL)
+        self.scaleT.set(float(self.angle.get()))
+        self.scaleT.config(command=self.TScale)
         self.scaleT.grid(row=1, column=0, pady=10)
         scaleT_label = Label(self.slider_frame, text="Angle:", bg='#C0C0C0')
         scaleT_label.grid(row=1, column=1)
 
         # Gravity Slider
-        self.scaleg = Scale(self.slider_frame, from_=1, to=20, length=300, bg='#C0C0C0', command=self.gScale, orient=tk.HORIZONTAL)
+        self.scaleg = Scale(self.slider_frame, from_=1, to=20, resolution=0.1, length=300, bg='#C0C0C0', orient=tk.HORIZONTAL)
+        self.scaleg.set(float(self.gravity.get()))
+        self.scaleg.config(command=self.gScale)
         self.scaleg.grid(row=2, column=0, pady=10)
         scaleg_label = Label(self.slider_frame, text="Gravity:", bg='#C0C0C0')
         scaleg_label.grid(row=2, column=1)
@@ -168,6 +184,8 @@ class ProjectileApp:
 
     def on_resize(self, event):
         """Handle window resize event."""
+        if event.widget is not self.root:
+            return
         width = event.width
         height = event.height
         self.canvas.config(width=width - 400, height=height - 220)
@@ -178,24 +196,41 @@ class ProjectileApp:
             v = float(self.velocity.get())
             T = float(self.angle.get())
             g = float(self.gravity.get())
-
-            X = ((v**2) * math.sin(math.radians(2 * T))) / g
-            h = ((v**2) * (math.sin(math.radians(T)))**2) / (2 * g)
-            t = (2 * v * math.sin(math.radians(T))) / g
-
-            self.text3.set(f"{X:.3f}")
-            self.text4.set(f"{h:.3f}")
-            self.text5.set(f"{t:.3f}")
-
-            self.animate_projectile(T, v, g)
         except ValueError:
-            messagebox.showinfo("Error", "Invalid input values.")
+            messagebox.showerror("Error", "Please enter numeric values.")
+            return
+
+        if v <= 0:
+            messagebox.showerror("Error", "Initial velocity must be greater than 0.")
+            return
+        if not 0 < T < 90:
+            messagebox.showerror("Error", "Angle must be between 0 and 90 degrees.")
+            return
+        if g <= 0:
+            messagebox.showerror("Error", "Gravity must be greater than 0.")
+            return
+
+        X = ((v**2) * math.sin(math.radians(2 * T))) / g
+        h = ((v**2) * (math.sin(math.radians(T)))**2) / (2 * g)
+        t = (2 * v * math.sin(math.radians(T))) / g
+
+        self.text3.set(f"{X:.3f}")
+        self.text4.set(f"{h:.3f}")
+        self.text5.set(f"{t:.3f}")
+
+        self.animate_projectile(T, v, g)
 
     def animate_projectile(self, T, v, g):
         """Animate the projectile motion on the canvas."""
+        if self.animation_after_id is not None:
+            self.root.after_cancel(self.animation_after_id)  # Stop any running animation
+            self.animation_after_id = None
         self.canvas.delete(tk.ALL)  # Clear previous drawings
-        a = ((v**2) * math.sin(math.radians(2 * T))) / g / 800  # Scaling factor for x
-        b = 440 / ((v**2) * (math.sin(math.radians(T)))**2) / (2 * g)  # Scaling factor for y
+
+        x_range = ((v**2) * math.sin(math.radians(2 * T))) / g
+        max_height = ((v**2) * (math.sin(math.radians(T)))**2) / (2 * g)
+        a = x_range / 800  # Scaling factor: metres per canvas pixel (x)
+        b = 440 / max_height  # Scaling factor: canvas pixels per metre (y)
 
         def move_arrow(x, prex, prey):
             # Calculate the next position
@@ -206,8 +241,10 @@ class ProjectileApp:
             # Draw the arrow body and head
             self.canvas.create_line(prex, prey + 500, x, y + 500, width=3)
             self.canvas.create_polygon(x, y + 500, x - 5, y + 495, x - 5, y + 505, fill="red")
-            if x < 800 and y < 490:
-                self.root.after(10, move_arrow, x + 5, x, y)  # Continue the animation
+            if x < 800:
+                self.animation_after_id = self.root.after(10, move_arrow, x + 5, x, y)
+            else:
+                self.animation_after_id = None
 
         move_arrow(0, 0, 0)
 
