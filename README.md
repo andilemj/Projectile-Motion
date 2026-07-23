@@ -14,6 +14,12 @@ installers). No third-party dependencies.
 python3 mainWindow.py
 ```
 
+> **macOS note:** Apple's system `/usr/bin/python3` works but is built against
+> the deprecated Tcl/Tk 8.5.9 (from 2011), which Apple itself warns is
+> unstable. For best results install Python from
+> [python.org](https://www.python.org/downloads/macos/), which bundles a
+> current Tk 8.6.
+
 ## Building an executable
 
 The project includes a PyInstaller spec used to produce the Windows build in
