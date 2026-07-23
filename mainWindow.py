@@ -1,57 +1,293 @@
-import tkinter as tk
 import math
-from tkinter import Label, StringVar, Entry, Button, Scale, Canvas, messagebox, Frame
+import tkinter as tk
+from time import monotonic
+from tkinter import StringVar, messagebox, ttk
+from tkinter import font as tkfont
 
-# Explicit colors on every widget: aqua Tk in macOS dark mode swaps the
-# default text color to white, which vanishes on this app's white background.
-BG = "white"
-FG = "black"
-SLIDER_BG = "#C0C0C0"
+# ---------------------------------------------------------------------------
+# Palette — explicit colors on every widget: aqua Tk in macOS dark mode swaps
+# default text to white, which would vanish on this app's light background.
+APP_BG = "#F5F7FA"
+CARD_BG = "#FFFFFF"
+CARD_BORDER = "#DDE3EC"
+TEXT = "#1E293B"
+MUTED = "#64748B"
+ACCENT = "#2563EB"
+ACCENT_ACTIVE = "#1D4ED8"
+SKY = "#FBFDFF"
+GRID = "#E2E8F0"
+AXIS = "#94A3B8"
+GROUND = "#64748B"
+
+TRAJECTORY_COLORS = ["#2563EB", "#DC2626", "#059669", "#D97706", "#7C3AED", "#DB2777"]
+MAX_KEPT_PATHS = 5
+
+GRAVITY_PRESETS = [
+    ("Mercury", 3.70), ("Venus", 8.87), ("Earth", 9.81), ("Moon", 1.62),
+    ("Mars", 3.71), ("Jupiter", 24.79), ("Saturn", 10.44), ("Uranus", 8.69),
+    ("Neptune", 11.15), ("Pluto", 0.62),
+]
+
+# Plot margins (px): room for tick labels and axis titles. The left margin is
+# computed per-redraw from the widest y tick label; these are the fixed ones.
+M_RIGHT, M_TOP, M_BOTTOM = 28, 28, 54
+CHAR_W = 7  # rough per-character width of the axis font, for label sizing
+
+ANIM_FRAME_MS = 16
+TRAIL_FADE_SEGMENTS = 24
+
+
+def nice_step(span, target=6):
+    """A 'nice' tick step (1/2/5 x 10^k) giving roughly `target` ticks."""
+    if span <= 0:
+        return 1.0
+    raw = span / target
+    mag = 10.0 ** math.floor(math.log10(raw))
+    for mult in (1, 2, 5, 10):
+        if raw <= mult * mag:
+            return mult * mag
+    return 10 * mag
+
+
+def blend(color, other, t):
+    """Blend two #RRGGBB colors; t=0 gives `color`, t=1 gives `other`."""
+    c = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    o = [int(other[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(c, o))
+
+
+class Trajectory:
+    """Physics of one launch, plus its display color."""
+
+    def __init__(self, v, angle_deg, g, color):
+        self.v = v
+        self.angle = angle_deg
+        self.g = g
+        self.color = color
+        rad = math.radians(angle_deg)
+        self.vx = v * math.cos(rad)
+        self.vy = v * math.sin(rad)
+        self.range = (v ** 2) * math.sin(2 * rad) / g
+        self.max_height = (v * math.sin(rad)) ** 2 / (2 * g)
+        self.flight_time = 2 * v * math.sin(rad) / g
+
+    def pos(self, t):
+        """Position (x, y) in metres at time t seconds."""
+        return self.vx * t, self.vy * t - 0.5 * self.g * t * t
+
+    def label(self):
+        return f"v={self.v:g}  θ={self.angle:g}°  g={self.g:g}"
 
 
 class ProjectileApp:
     def __init__(self, root):
-        # Initialize main window
         self.root = root
         self.root.title("Projectile Motion")
-        self.root.configure(background=BG)
+        self.root.configure(background=APP_BG)
 
-        # Configure the root window grid to center content
-        self.root.grid_rowconfigure(0, weight=1)
-        self.root.grid_columnconfigure(0, weight=1)
+        self._setup_fonts()
+        self._setup_style()
 
-        self.parent_frame = tk.Frame(self.root, bg=BG)
-        self.parent_frame.grid(row=0, column=0, sticky="nsew")
-
-        # Layout: inputs | canvas | results on row 0, sliders on row 1,
-        # help on row 2. Only the canvas cell absorbs extra space, so the
-        # side panels and sliders always stay on screen.
-        self.parent_frame.grid_rowconfigure(0, weight=1)
-        self.parent_frame.grid_columnconfigure(1, weight=1)
-
-        # Initialize variables for inputs and results
+        # Input variables
         self.velocity = StringVar()
         self.angle = StringVar()
         self.gravity = StringVar()
-        self.text3 = StringVar()  # For horizontal distance
-        self.text4 = StringVar()  # For max height
-        self.text5 = StringVar()  # For time taken
+        self.keep_paths = tk.BooleanVar(value=False)
 
-        # Handle to the pending animation callback so it can be cancelled
+        # Result / live-readout variables
+        self.res_range = StringVar(value="—")
+        self.res_height = StringVar(value="—")
+        self.res_time = StringVar(value="—")
+        self.res_vx = StringVar(value="—")
+        self.res_vy = StringVar(value="—")
+        self.live_t = StringVar(value="—")
+        self.live_x = StringVar(value="—")
+        self.live_y = StringVar(value="—")
+
+        # Plot / animation state
+        self.trajectories = []      # kept (overlaid) trajectories
+        self.active = None          # most recent Trajectory
+        self.anim = None            # {'start': monotonic, 'duration': s} while flying
         self.animation_after_id = None
-        # Guard so programmatic slider moves don't re-trigger calculation
+        self.resize_after_id = None
         self.syncing_sliders = False
+        self._color_index = 0
+        self._trail_ids = []
+        self._trail_last = None
+        self._ball_id = None
+        self._ready = False         # suppress traces while building
 
-        # Setup all UI components
-        self.setup_ui()
+        self._build_ui()
+
+        # Defaults (set after the UI exists so traces can sync the preset box)
+        self._ready = True
+        self.velocity.set('100')
+        self.angle.set('45')
+        self.gravity.set('9.81')
+        self._sync_sliders(100.0, 45.0, 9.81)
 
         # Size the window: never smaller than the layout needs, then maximize
         self.root.update_idletasks()
-        req_w = self.parent_frame.winfo_reqwidth()
-        req_h = self.parent_frame.winfo_reqheight()
+        req_w = self.root.winfo_reqwidth()
+        req_h = self.root.winfo_reqheight()
         self.root.minsize(req_w, req_h)
         self.root.geometry(f"{req_w}x{req_h}")
         self.maximize_window()
+
+    # ------------------------------------------------------------------ setup
+
+    def _setup_fonts(self):
+        family = tkfont.nametofont('TkDefaultFont').actual('family')
+        available = set(tkfont.families())
+        mono = next((f for f in ("SF Mono", "Menlo", "Consolas", "DejaVu Sans Mono")
+                     if f in available), "Courier")
+        self.font_ui = (family, 12)
+        self.font_small = (family, 11)
+        self.font_title = (family, 20, "bold")
+        self.font_card_title = (family, 11, "bold")
+        self.font_mono = (mono, 12)
+        self.font_axis = (family, 10)
+
+    def _setup_style(self):
+        style = ttk.Style(self.root)
+        style.theme_use('clam')
+        style.configure('.', background=APP_BG, foreground=TEXT, font=self.font_ui)
+        style.configure('Title.TLabel', font=self.font_title, background=APP_BG)
+        style.configure('Card.TLabel', background=CARD_BG, foreground=TEXT)
+        style.configure('CardTitle.TLabel', background=CARD_BG, foreground=MUTED,
+                        font=self.font_card_title)
+        style.configure('Muted.TLabel', background=CARD_BG, foreground=MUTED,
+                        font=self.font_small)
+        style.configure('Value.TLabel', background=CARD_BG, foreground=TEXT,
+                        font=self.font_mono)
+        style.configure('TButton', padding=(12, 6))
+        # lightcolor/darkcolor are clam's 3D bevel colors — set to the fill so
+        # the accent button renders flat; focuscolor must contrast the fill or
+        # the keyboard focus ring is invisible
+        style.configure('Accent.TButton', background=ACCENT, foreground='#FFFFFF',
+                        bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT,
+                        focuscolor='#BFDBFE', padding=(14, 7))
+        style.map('Accent.TButton',
+                  background=[('pressed', ACCENT_ACTIVE), ('active', ACCENT_ACTIVE)],
+                  foreground=[('pressed', '#FFFFFF'), ('active', '#FFFFFF')],
+                  lightcolor=[('pressed', ACCENT_ACTIVE), ('active', ACCENT_ACTIVE)],
+                  darkcolor=[('pressed', ACCENT_ACTIVE), ('active', ACCENT_ACTIVE)])
+        style.configure('TEntry', fieldbackground='#FFFFFF', foreground=TEXT,
+                        insertcolor=TEXT, padding=4)
+        style.configure('Card.TCheckbutton', background=CARD_BG, foreground=TEXT,
+                        font=self.font_small)
+        style.map('Card.TCheckbutton', background=[('active', CARD_BG)])
+        style.configure('Horizontal.TScale', troughcolor=GRID, background=ACCENT)
+        style.configure('TCombobox', fieldbackground='#FFFFFF', foreground=TEXT,
+                        arrowcolor=TEXT, padding=3)
+        # clam maps the readonly (and readonly+focus) combobox field to gray /
+        # dark navy, outranking the configure above — override the map itself
+        style.map('TCombobox',
+                  fieldbackground=[('readonly', '#FFFFFF')],
+                  foreground=[('readonly', TEXT)])
+
+    def _build_ui(self):
+        # Header
+        header = tk.Frame(self.root, bg=APP_BG)
+        header.pack(fill='x', padx=18, pady=(14, 6))
+        ttk.Label(header, text="Projectile Motion", style='Title.TLabel').pack(side='left')
+        ttk.Button(header, text="Help", command=self.show_help).pack(side='right')
+
+        # Body: controls (left) + plot (right)
+        body = tk.Frame(self.root, bg=APP_BG)
+        body.pack(fill='both', expand=True, padx=18, pady=(4, 16))
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=1)
+
+        left = tk.Frame(body, bg=APP_BG)
+        left.grid(row=0, column=0, sticky='n')
+
+        self._build_inputs_card(left)
+        self._build_results_card(left)
+        self._build_flight_card(left)
+
+        # Plot card
+        plot_border = tk.Frame(body, bg=CARD_BORDER)
+        plot_border.grid(row=0, column=1, sticky='nsew', padx=(16, 0))
+        self.canvas = tk.Canvas(plot_border, bg=SKY, highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True, padx=1, pady=1)
+        self.canvas.bind('<Configure>', self._on_canvas_resize)
+
+    def _card(self, parent, title):
+        border = tk.Frame(parent, bg=CARD_BORDER)
+        border.pack(fill='x', pady=(0, 12))
+        inner = tk.Frame(border, bg=CARD_BG, padx=14, pady=12)
+        inner.pack(fill='both', expand=True, padx=1, pady=1)
+        ttk.Label(inner, text=title, style='CardTitle.TLabel').pack(anchor='w', pady=(0, 8))
+        return inner
+
+    def _build_inputs_card(self, parent):
+        card = self._card(parent, "LAUNCH PARAMETERS")
+        grid = tk.Frame(card, bg=CARD_BG)
+        grid.pack(fill='x')
+        grid.grid_columnconfigure(0, weight=1)
+
+        def param_row(row, label, var, slider_cmd, frm, to):
+            ttk.Label(grid, text=label, style='Card.TLabel').grid(
+                row=row, column=0, sticky='w', pady=(6, 0))
+            entry = ttk.Entry(grid, textvariable=var, width=8, font=self.font_mono,
+                              justify='right')
+            entry.grid(row=row, column=1, sticky='e', pady=(6, 0))
+            entry.bind('<Return>', lambda e: self.launch())
+            scale = ttk.Scale(grid, from_=frm, to=to, orient='horizontal',
+                              length=220, command=slider_cmd)
+            scale.grid(row=row + 1, column=0, columnspan=2, sticky='ew', pady=(2, 2))
+            return scale
+
+        self.scale_v = param_row(0, "Initial velocity (m/s)", self.velocity,
+                                 self._on_velocity_slider, 1, 1000)
+        self.scale_T = param_row(2, "Launch angle (°)", self.angle,
+                                 self._on_angle_slider, 1, 89)
+        self.scale_g = param_row(4, "Gravity (m/s²)", self.gravity,
+                                 self._on_gravity_slider, 0.5, 30)
+
+        # Gravity presets
+        preset_row = tk.Frame(card, bg=CARD_BG)
+        preset_row.pack(fill='x', pady=(8, 0))
+        ttk.Label(preset_row, text="Preset", style='Card.TLabel').pack(side='left')
+        self.preset_box = ttk.Combobox(
+            preset_row, state='readonly', width=16,
+            values=["Custom"] + [f"{name} — {g:g}" for name, g in GRAVITY_PRESETS])
+        self.preset_box.pack(side='right')
+        self.preset_box.bind('<<ComboboxSelected>>', self._on_preset_selected)
+        self.gravity.trace_add('write', self._on_gravity_written)
+
+        ttk.Checkbutton(card, text="Keep previous paths", variable=self.keep_paths,
+                        style='Card.TCheckbutton').pack(anchor='w', pady=(10, 0))
+
+        buttons = tk.Frame(card, bg=CARD_BG)
+        buttons.pack(fill='x', pady=(10, 0))
+        ttk.Button(buttons, text="Launch", style='Accent.TButton',
+                   command=self.launch).pack(side='left')
+        ttk.Button(buttons, text="Clear plot",
+                   command=self.clear_plot).pack(side='right')
+
+    def _build_results_card(self, parent):
+        card = self._card(parent, "RESULTS")
+        for text, var in [("Range", self.res_range),
+                          ("Max height", self.res_height),
+                          ("Flight time", self.res_time),
+                          ("Velocity x", self.res_vx),
+                          ("Velocity y", self.res_vy)]:
+            row = tk.Frame(card, bg=CARD_BG)
+            row.pack(fill='x', pady=1)
+            ttk.Label(row, text=text, style='Muted.TLabel').pack(side='left')
+            ttk.Label(row, textvariable=var, style='Value.TLabel').pack(side='right')
+
+    def _build_flight_card(self, parent):
+        card = self._card(parent, "FLIGHT")
+        for text, var in [("Time", self.live_t),
+                          ("Distance", self.live_x),
+                          ("Height", self.live_y)]:
+            row = tk.Frame(card, bg=CARD_BG)
+            row.pack(fill='x', pady=1)
+            ttk.Label(row, text=text, style='Muted.TLabel').pack(side='left')
+            ttk.Label(row, textvariable=var, style='Value.TLabel').pack(side='right')
 
     def maximize_window(self):
         """Maximize the window. 'zoomed' only works on Windows — aqua Tk ignores
@@ -66,146 +302,19 @@ class ProjectileApp:
             width, height = self.root.wm_maxsize()
             self.root.geometry(f"{width}x{height}+0+0")
 
-    def setup_ui(self):
-        """Sets up all UI components (inputs, canvas, sliders, etc.)."""
-        self.setup_frames()
-        self.setup_inputs()
-        self.setup_output_labels()
-        self.setup_canvas()
-        self.setup_sliders()
-        self.setup_buttons()
-
-    def setup_frames(self):
-        """Create frames for each section to group widgets logically."""
-        self.input_frame = Frame(self.parent_frame, bg=BG)
-        self.input_frame.grid(row=0, column=0, padx=20, pady=10, sticky="n")
-
-        self.canvas_frame = tk.Frame(self.parent_frame, bg=BG)
-        self.canvas_frame.grid(row=0, column=1, pady=10, sticky="nsew")
-        self.canvas_frame.grid_rowconfigure(0, weight=1)
-        self.canvas_frame.grid_columnconfigure(0, weight=1)
-
-        self.output_frame = tk.Frame(self.parent_frame, bg=BG)
-        self.output_frame.grid(row=0, column=2, padx=20, pady=10, sticky="n")
-
-        self.slider_frame = tk.Frame(self.parent_frame, bg=BG)
-        self.slider_frame.grid(row=1, column=1, pady=10)
-
-    def setup_inputs(self):
-        """Define input fields within the input frame."""
-        input_label = Label(self.input_frame, text="Inputs", bg=BG, fg=FG)
-        input_label.config(font=("Courier", 18))
-        input_label.grid(row=0, column=0, columnspan=2, pady=10)
-
-        # Velocity Input
-        velocity_label = Label(self.input_frame, text="Initial Velocity", bg=BG, fg=FG)
-        velocity_label.grid(row=1, column=0, sticky="w", padx=10)
-        velocity_entry = Entry(self.input_frame, textvariable=self.velocity,
-                               bg=BG, fg=FG, insertbackground=FG, highlightbackground=BG)
-        velocity_entry.grid(row=1, column=1, pady=5)
-
-        # Angle Input
-        angle_label = Label(self.input_frame, text="Angle From the Horizontal", bg=BG, fg=FG)
-        angle_label.grid(row=2, column=0, sticky="w", padx=10)
-        angle_entry = Entry(self.input_frame, textvariable=self.angle,
-                            bg=BG, fg=FG, insertbackground=FG, highlightbackground=BG)
-        angle_entry.grid(row=2, column=1, pady=5)
-
-        # Gravity Input
-        gravity_label = Label(self.input_frame, text="Gravity", bg=BG, fg=FG)
-        gravity_label.grid(row=3, column=0, sticky="w", padx=10)
-        gravity_entry = Entry(self.input_frame, textvariable=self.gravity,
-                              bg=BG, fg=FG, insertbackground=FG, highlightbackground=BG)
-        gravity_entry.grid(row=3, column=1, pady=5)
-
-        # Set default values for input fields
-        self.velocity.set('100')
-        self.angle.set('45')
-        self.gravity.set('9.8')
-
-    def setup_output_labels(self):
-        """Define output labels within the output frame."""
-        output_label = Label(self.output_frame, text="Results", bg=BG, fg=FG)
-        output_label.config(font=("Courier", 18))
-        output_label.grid(row=0, column=0, columnspan=2, pady=10)
-
-        # Horizontal Distance
-        hd = Label(self.output_frame, text="Horizontal Distance (m):", bg=BG, fg=FG)
-        hd.grid(row=1, column=0, sticky="w", padx=10)
-        r_hd = Label(self.output_frame, textvariable=self.text3, bg=BG, fg=FG)
-        r_hd.grid(row=1, column=1, sticky="w", padx=10)
-
-        # Maximum Height
-        max_h = Label(self.output_frame, text="Maximum Height (m):", bg=BG, fg=FG)
-        max_h.grid(row=2, column=0, sticky="w", padx=10)
-        r_max_h = Label(self.output_frame, textvariable=self.text4, bg=BG, fg=FG)
-        r_max_h.grid(row=2, column=1, sticky="w", padx=10)
-
-        # Time Taken
-        tt = Label(self.output_frame, text="Time Taken (s):", bg=BG, fg=FG)
-        tt.grid(row=3, column=0, sticky="w", padx=10)
-        r_tt = Label(self.output_frame, textvariable=self.text5, bg=BG, fg=FG)
-        r_tt.grid(row=3, column=1, sticky="w", padx=10)
-
-    def setup_canvas(self):
-        """Sets up the canvas for graphing projectile motion; it fills its grid cell."""
-        self.canvas = Canvas(self.canvas_frame, bg=BG,
-                             highlightthickness=1, highlightbackground="#B0B0B0")
-        self.canvas.grid(row=0, column=0, sticky="nsew")
-
-    def setup_sliders(self):
-        """Define sliders for velocity, angle, and gravity within the slider frame."""
-        # Velocity Slider
-        self.scalev = Scale(self.slider_frame, from_=1, to=2000, length=300,
-                            bg=SLIDER_BG, fg=FG, orient=tk.HORIZONTAL)
-        self.scalev.set(float(self.velocity.get()))
-        self.scalev.config(command=self.vScale)
-        self.scalev.grid(row=0, column=0, pady=10)
-        scalev_label = Label(self.slider_frame, text="Initial Velocity:", bg=SLIDER_BG, fg=FG)
-        scalev_label.grid(row=0, column=1)
-
-        # Angle Slider
-        self.scaleT = Scale(self.slider_frame, from_=1, to=89, length=300,
-                            bg=SLIDER_BG, fg=FG, orient=tk.HORIZONTAL)
-        self.scaleT.set(float(self.angle.get()))
-        self.scaleT.config(command=self.TScale)
-        self.scaleT.grid(row=1, column=0, pady=10)
-        scaleT_label = Label(self.slider_frame, text="Angle:", bg=SLIDER_BG, fg=FG)
-        scaleT_label.grid(row=1, column=1)
-
-        # Gravity Slider
-        self.scaleg = Scale(self.slider_frame, from_=1, to=20, resolution=0.1, length=300,
-                            bg=SLIDER_BG, fg=FG, orient=tk.HORIZONTAL)
-        self.scaleg.set(float(self.gravity.get()))
-        self.scaleg.config(command=self.gScale)
-        self.scaleg.grid(row=2, column=0, pady=10)
-        scaleg_label = Label(self.slider_frame, text="Gravity:", bg=SLIDER_BG, fg=FG)
-        scaleg_label.grid(row=2, column=1)
-
-    def setup_buttons(self):
-        """Sets up buttons for actions (Calculate, Help, etc.)."""
-        calculate_button = Button(self.input_frame, text="Calculate",
-                                  command=self.projectile, highlightbackground=BG)
-        calculate_button.grid(row=4, column=0, columnspan=2, pady=10)
-
-        help_button = Button(self.parent_frame, text="Help",
-                             command=self.show_help, highlightbackground=BG)
-        help_button.grid(row=2, column=1, pady=10)
-
     def show_help(self):
-        """Shows a help message."""
-        message = ("This application helps you visualize projectile motion. "
-                   "Enter initial velocity, angle, and gravity, or use sliders. "
-                   "Results are displayed on the right.")
-        messagebox.showinfo("Help", message)
+        messagebox.showinfo(
+            "Help",
+            "Set the initial velocity, launch angle, and gravity — type values, "
+            "drag the sliders, or pick a gravity preset — then press Launch "
+            "(or Enter).\n\n"
+            "The projectile flies across the plot in scaled real time; the "
+            "Flight panel shows its live position. Tick \"Keep previous paths\" "
+            "to overlay launches and compare them.")
 
-    def projectile(self, show_errors=True):
-        """Calculate the projectile motion and update the results.
+    # ------------------------------------------------------------- validation
 
-        show_errors=False suppresses the error dialogs; slider callbacks use it
-        so dragging a slider while another entry is mid-edit doesn't pop a
-        modal dialog on every tick.
-        """
+    def _read_inputs(self, show_errors):
         def invalid(msg):
             if show_errors:
                 messagebox.showerror("Error", msg)
@@ -216,118 +325,363 @@ class ProjectileApp:
             g = float(self.gravity.get())
         except ValueError:
             invalid("Please enter numeric values.")
-            return
+            return None
 
         # isfinite also rejects 'inf'/'nan', which parse as floats but would
-        # crash the slider sync and the animation scaling
-        if not math.isfinite(v) or v <= 0:
-            invalid("Initial velocity must be a positive number.")
-            return
+        # break the plot scaling; the caps keep the math well-conditioned
+        if not math.isfinite(v) or not 0 < v <= 5000:
+            invalid("Initial velocity must be between 0 and 5000 m/s.")
+            return None
         if not math.isfinite(T) or not 0 < T < 90:
             invalid("Angle must be between 0 and 90 degrees.")
+            return None
+        if not math.isfinite(g) or not 0 < g <= 500:
+            invalid("Gravity must be between 0 and 500 m/s².")
+            return None
+        return v, T, g
+
+    # ---------------------------------------------------------------- actions
+
+    def launch(self, show_errors=True, from_slider=False):
+        """Validate inputs, then fire a new projectile.
+
+        from_slider=True replaces the active trajectory in place instead of
+        pushing it onto the kept list — otherwise a single slider drag would
+        flood the overlay with one near-identical path per tick and evict the
+        comparisons the user deliberately kept.
+        """
+        parsed = self._read_inputs(show_errors)
+        if parsed is None:
             return
-        if not math.isfinite(g) or g <= 0:
-            invalid("Gravity must be a positive number.")
-            return
+        v, T, g = parsed
 
-        X = ((v**2) * math.sin(math.radians(2 * T))) / g
-        h = ((v**2) * (math.sin(math.radians(T)))**2) / (2 * g)
-        t = (2 * v * math.sin(math.radians(T))) / g
+        if self.active is not None:
+            if self.keep_paths.get():
+                if not from_slider:
+                    self.trajectories.append(self.active)
+                    self.trajectories = self.trajectories[-MAX_KEPT_PATHS:]
+                    self._color_index += 1
+            else:
+                self.trajectories = []
+                self._color_index = 0
+        color = TRAJECTORY_COLORS[self._color_index % len(TRAJECTORY_COLORS)]
+        self.active = Trajectory(v, T, g, color)
 
-        self.text3.set(f"{X:.3f}")
-        self.text4.set(f"{h:.3f}")
-        self.text5.set(f"{t:.3f}")
+        self.res_range.set(f"{self.active.range:,.2f} m")
+        self.res_height.set(f"{self.active.max_height:,.2f} m")
+        self.res_time.set(f"{self.active.flight_time:,.2f} s")
+        self.res_vx.set(f"{self.active.vx:,.2f} m/s")
+        self.res_vy.set(f"{self.active.vy:,.2f} m/s")
 
-        self.sync_sliders(v, T, g)
-        self.animate_projectile(T, v, g)
+        self._sync_sliders(v, T, g)
+        self._start_animation()
 
-    def sync_sliders(self, v, T, g):
-        """Move the sliders to match typed values without re-triggering calculation."""
+    def clear_plot(self):
+        self._cancel_animation()
+        self.trajectories = []
+        self.active = None
+        self._color_index = 0
+        for var in (self.res_range, self.res_height, self.res_time,
+                    self.res_vx, self.res_vy, self.live_t, self.live_x, self.live_y):
+            var.set("—")
+        self.redraw()
+
+    # ---------------------------------------------------------------- sliders
+
+    def _sync_sliders(self, v, T, g):
+        """Move the sliders to match typed values without re-triggering launch."""
         self.syncing_sliders = True
         try:
-            self.scalev.set(v)
-            self.scaleT.set(T)
-            self.scaleg.set(g)
+            self.scale_v.set(v)
+            self.scale_T.set(T)
+            self.scale_g.set(g)
             # Scale may deliver its command callback via an idle event; flush
             # those now while the guard is still up.
             self.root.update_idletasks()
         finally:
             self.syncing_sliders = False
 
-    def animate_projectile(self, T, v, g):
-        """Animate the projectile motion on the canvas, scaled to its current size."""
-        if self.animation_after_id is not None:
-            self.root.after_cancel(self.animation_after_id)  # Stop any running animation
-            self.animation_after_id = None
-        self.canvas.delete(tk.ALL)  # Clear previous drawings
+    def _slider_changed(self, var, value, ndigits):
+        """Round a slider delivery and apply it if it's a genuine user drag.
 
-        self.canvas.update_idletasks()
-        margin = 40
-        plot_w = max(self.canvas.winfo_width() - 2 * margin, 100)
-        plot_h = max(self.canvas.winfo_height() - 2 * margin, 100)
-        baseline = plot_h + margin  # y coordinate of the ground line
-
-        x_range = ((v**2) * math.sin(math.radians(2 * T))) / g
-        max_height = ((v**2) * (math.sin(math.radians(T)))**2) / (2 * g)
-        a = x_range / plot_w  # metres per canvas pixel (x)
-        b = plot_h / max_height  # canvas pixels per metre (y)
-
-        # Ground line
-        self.canvas.create_line(margin, baseline, margin + plot_w, baseline, fill="#808080")
-
-        def move_arrow(x, prex, prey):
-            # Calculate the next position
-            y = -b * ((x * a * math.tan(math.radians(T))) -
-                      ((g * (x * a)**2) / (2 * (v**2) *
-                                           ((math.cos(math.radians(T)))**2))))
-
-            # Draw the arrow body and head
-            self.canvas.create_line(margin + prex, baseline + prey,
-                                    margin + x, baseline + y, width=3, fill=FG)
-            self.canvas.create_polygon(margin + x, baseline + y,
-                                       margin + x - 5, baseline + y - 5,
-                                       margin + x - 5, baseline + y + 5, fill="red")
-            if x < plot_w:
-                self.animation_after_id = self.root.after(
-                    10, move_arrow, min(x + 5, plot_w), x, y)
-            else:
-                self.animation_after_id = None
-
-        move_arrow(0, 0, 0)
-
-    def _slider_moved(self, var, value):
-        """True when the slider no longer matches its entry — i.e. a user drag.
-
-        Tk latches a Scale's command at .set() time and delivers it when the
-        scale is next displayed (even at first map), so a callback alone does
-        not mean the user did anything. A delivery carrying the value the entry
-        already holds is one of those echoes and must not recalculate.
+        Tk can deliver echo callbacks for programmatic sets (including one
+        latched at first map), so a delivery matching the entry is ignored.
         """
+        if self.syncing_sliders:
+            return
+        val = round(float(value), ndigits)
+        if ndigits == 0:
+            val = int(val)
         try:
-            return float(var.get()) != float(value)
+            if float(var.get()) == float(val):
+                return
         except ValueError:
-            return True
+            pass
+        var.set(str(val))
+        self.launch(show_errors=False, from_slider=True)
 
-    def TScale(self, value):
-        """Handle changes to the angle slider."""
-        if self.syncing_sliders or not self._slider_moved(self.angle, value):
-            return
-        self.angle.set(value)
-        self.projectile(show_errors=False)
+    def _on_velocity_slider(self, value):
+        self._slider_changed(self.velocity, value, 0)
 
-    def vScale(self, value):
-        """Handle changes to the velocity slider."""
-        if self.syncing_sliders or not self._slider_moved(self.velocity, value):
-            return
-        self.velocity.set(value)
-        self.projectile(show_errors=False)
+    def _on_angle_slider(self, value):
+        self._slider_changed(self.angle, value, 0)
 
-    def gScale(self, value):
-        """Handle changes to the gravity slider."""
-        if self.syncing_sliders or not self._slider_moved(self.gravity, value):
+    def _on_gravity_slider(self, value):
+        self._slider_changed(self.gravity, value, 1)
+
+    # ---------------------------------------------------------------- presets
+
+    def _on_preset_selected(self, event=None):
+        choice = self.preset_box.get()
+        for name, g in GRAVITY_PRESETS:
+            if choice.startswith(name):
+                self.gravity.set(f"{g:g}")
+                self.launch(show_errors=False)
+                return
+
+    def _on_gravity_written(self, *args):
+        """Keep the preset box in step with the gravity entry."""
+        if not self._ready:
             return
-        self.gravity.set(value)
-        self.projectile(show_errors=False)
+        try:
+            g = float(self.gravity.get())
+        except ValueError:
+            self.preset_box.set("Custom")
+            return
+        for name, preset_g in GRAVITY_PRESETS:
+            if abs(g - preset_g) < 0.005:
+                self.preset_box.set(f"{name} — {preset_g:g}")
+                return
+        self.preset_box.set("Custom")
+
+    # ------------------------------------------------------------------- plot
+
+    def _plot_geometry(self):
+        w = max(self.canvas.winfo_width(), 320)
+        h = max(self.canvas.winfo_height(), 240)
+        return w, h, h - M_TOP - M_BOTTOM
+
+    def _bounds(self):
+        """Data range (x_max, y_max) in metres covering every shown trajectory."""
+        trajs = self.trajectories + ([self.active] if self.active else [])
+        if not trajs:
+            return 100.0, 50.0
+        return (max(t.range for t in trajs) * 1.05,
+                max(t.max_height for t in trajs) * 1.10)
+
+    def _to_px(self, x, y):
+        x_max, y_max, plot_w, plot_h, m_left = self._xform
+        return (m_left + x / x_max * plot_w,
+                M_TOP + plot_h - y / y_max * plot_h)
+
+    def _curve_coords(self, traj, t_end, samples=90):
+        pts = []
+        for i in range(samples + 1):
+            t = t_end * i / samples
+            pts.extend(self._to_px(*traj.pos(t)))
+        return pts
+
+    def redraw(self):
+        """Full static redraw: axes, grid, kept curves, and the active curve
+        (up to the current animation time if a flight is in progress)."""
+        c = self.canvas
+        c.delete('all')
+        w, h, plot_h = self._plot_geometry()
+        x_max, y_max = self._bounds()
+
+        # Y ticks first: the left margin must fit the widest label so long
+        # values never collide with the rotated axis title at the far left
+        y_step = nice_step(y_max, target=5)
+        y_ticks = []
+        y = y_step
+        while y <= y_max * 1.0001:
+            y_ticks.append(y)
+            y += y_step
+        widest = max((len(f"{v:g}") for v in y_ticks), default=1)
+        m_left = max(56, 34 + CHAR_W * widest)
+        plot_w = w - m_left - M_RIGHT
+        self._xform = (x_max, y_max, plot_w, plot_h, m_left)
+
+        baseline = M_TOP + plot_h
+
+        # Grid + ticks
+        x_step = nice_step(x_max)
+        x = x_step
+        while x <= x_max * 1.0001:
+            px = m_left + x / x_max * plot_w
+            c.create_line(px, M_TOP, px, baseline, fill=GRID)
+            c.create_text(px, baseline + 8, text=f"{x:g}", anchor='n',
+                          fill=MUTED, font=self.font_axis)
+            x += x_step
+        for y in y_ticks:
+            py = M_TOP + plot_h - y / y_max * plot_h
+            c.create_line(m_left, py, m_left + plot_w, py, fill=GRID)
+            c.create_text(m_left - 8, py, text=f"{y:g}", anchor='e',
+                          fill=MUTED, font=self.font_axis)
+
+        # Axes
+        c.create_line(m_left, M_TOP, m_left, baseline, fill=AXIS)
+        c.create_line(m_left, baseline, m_left + plot_w, baseline,
+                      fill=GROUND, width=2)
+        c.create_text(m_left, baseline + 8, text="0", anchor='n',
+                      fill=MUTED, font=self.font_axis)
+        c.create_text(m_left + plot_w / 2, h - 10, text="Distance (m)",
+                      anchor='s', fill=MUTED, font=self.font_axis)
+        c.create_text(14, M_TOP + plot_h / 2, text="Height (m)", angle=90,
+                      anchor='center', fill=MUTED, font=self.font_axis)
+
+        # Kept (overlaid) trajectories
+        for traj in self.trajectories:
+            c.create_line(*self._curve_coords(traj, traj.flight_time),
+                          fill=blend(traj.color, SKY, 0.25), width=2, smooth=True)
+
+        self._trail_ids = []
+        self._ball_id = None
+
+        if self.active is None:
+            c.create_text(m_left + plot_w / 2, M_TOP + plot_h / 2,
+                          text="Set parameters and press Launch",
+                          fill=MUTED, font=self.font_ui)
+            self._draw_legend(c, plot_w, m_left)
+            return
+
+        traj = self.active
+        if self.anim is not None:
+            # Mid-flight: faint dashed guide, trail so far, and the ball
+            c.create_line(*self._curve_coords(traj, traj.flight_time),
+                          fill=blend(traj.color, SKY, 0.75), width=1,
+                          dash=(4, 4), smooth=True)
+            sim_t = self._sim_time()
+            if sim_t > 0:
+                c.create_line(*self._curve_coords(traj, sim_t),
+                              fill=traj.color, width=3, smooth=True)
+            self._draw_legend(c, plot_w, m_left)
+            px, py = self._to_px(*traj.pos(sim_t))
+            self._trail_last = (px, py)
+            self._ball_id = self._draw_ball(px, py, traj.color)
+        else:
+            # Finished: full curve plus apex / range markers
+            c.create_line(*self._curve_coords(traj, traj.flight_time),
+                          fill=traj.color, width=3, smooth=True)
+            apex_x, apex_y = self._to_px(traj.range / 2, traj.max_height)
+            c.create_oval(apex_x - 3, apex_y - 3, apex_x + 3, apex_y + 3,
+                          fill=traj.color, outline='')
+            # Clamp the apex label inside the plot and clear of the ground line
+            h_text = f"H = {traj.max_height:,.2f} m"
+            half = CHAR_W * len(h_text) / 2
+            hx = min(max(apex_x, m_left + half), m_left + plot_w - half)
+            hy = max(min(apex_y - 10, baseline - 28), M_TOP + 8)
+            c.create_text(hx, hy, text=h_text, anchor='s',
+                          fill=TEXT, font=self.font_axis)
+            end_x, end_y = self._to_px(traj.range, 0)
+            c.create_oval(end_x - 4, end_y - 4, end_x + 4, end_y + 4,
+                          fill=traj.color, outline='')
+            # Range label sits left of the marker, clear of the descending
+            # curve; flip it to the right when the landing is near the axis
+            r_text = f"R = {traj.range:,.2f} m"
+            if end_x - m_left < CHAR_W * len(r_text) + 14:
+                rx, r_anchor = end_x + 10, 'sw'
+            else:
+                rx, r_anchor = end_x - 10, 'se'
+            c.create_text(rx, end_y - 14, text=r_text, anchor=r_anchor,
+                          fill=TEXT, font=self.font_axis)
+            self._draw_legend(c, plot_w, m_left)
+
+    def _draw_legend(self, c, plot_w, m_left):
+        """Legend on an opaque card so curves can't strike through the text."""
+        legend = self.trajectories + ([self.active] if self.active else [])
+        if len(legend) < 2:
+            return
+        rows = [(t.color, t.label()) for t in legend]
+        width = CHAR_W * max(len(s) for _, s in rows) + 34
+        height = 18 * len(rows) + 8
+        x2 = m_left + plot_w - 6
+        x1 = x2 - width
+        y1 = M_TOP + 6
+        c.create_rectangle(x1, y1, x2, y1 + height,
+                           fill=CARD_BG, outline=CARD_BORDER)
+        for i, (color, text) in enumerate(rows):
+            y = y1 + 13 + i * 18
+            c.create_line(x1 + 8, y, x1 + 22, y, fill=color, width=3)
+            c.create_text(x1 + 28, y, text=text, anchor='w',
+                          fill=TEXT, font=self.font_axis)
+
+    def _draw_ball(self, px, py, color):
+        return self.canvas.create_oval(px - 6, py - 6, px + 6, py + 6,
+                                       fill=color, outline=blend(color, "#000000", 0.25),
+                                       width=1)
+
+    # -------------------------------------------------------------- animation
+
+    def _start_animation(self):
+        self._cancel_animation()
+        traj = self.active
+        duration = min(4.0, max(0.8, traj.flight_time * 0.25))
+        self.anim = {'start': monotonic(), 'duration': duration}
+        self.redraw()
+        self._tick_animation()
+
+    def _sim_time(self):
+        p = (monotonic() - self.anim['start']) / self.anim['duration']
+        return min(1.0, max(0.0, p)) * self.active.flight_time
+
+    def _tick_animation(self):
+        self.animation_after_id = None
+        if self.anim is None or self.active is None:
+            return
+        traj = self.active
+        sim_t = self._sim_time()
+        x, y = traj.pos(sim_t)
+        y = max(y, 0.0)
+
+        self.live_t.set(f"{sim_t:,.2f} s")
+        self.live_x.set(f"{x:,.2f} m")
+        self.live_y.set(f"{y:,.2f} m")
+
+        px, py = self._to_px(x, y)
+        if self._trail_last is not None:
+            seg = self.canvas.create_line(*self._trail_last, px, py,
+                                          fill=traj.color, width=3,
+                                          capstyle='round')
+            self._trail_ids.append(seg)
+            self._fade_trail(traj.color)
+        self._trail_last = (px, py)
+        if self._ball_id is not None:
+            self.canvas.coords(self._ball_id, px - 6, py - 6, px + 6, py + 6)
+            self.canvas.tag_raise(self._ball_id)
+
+        if sim_t >= traj.flight_time:
+            self.anim = None
+            self.redraw()
+        else:
+            self.animation_after_id = self.root.after(ANIM_FRAME_MS,
+                                                      self._tick_animation)
+
+    def _fade_trail(self, color):
+        """Comet effect: recent trail segments at full color, older ones settle
+        at a lighter tint (still visible so the path remains drawn)."""
+        recent = self._trail_ids[-TRAIL_FADE_SEGMENTS:]
+        n = len(recent)
+        for i, seg in enumerate(recent):
+            t = 0.45 * (1 - (i + 1) / n)
+            self.canvas.itemconfig(seg, fill=blend(color, SKY, t))
+
+    def _cancel_animation(self):
+        if self.animation_after_id is not None:
+            self.root.after_cancel(self.animation_after_id)
+            self.animation_after_id = None
+        self.anim = None
+
+    # ----------------------------------------------------------------- resize
+
+    def _on_canvas_resize(self, event):
+        if self.resize_after_id is not None:
+            self.root.after_cancel(self.resize_after_id)
+        self.resize_after_id = self.root.after(100, self._resize_redraw)
+
+    def _resize_redraw(self):
+        self.resize_after_id = None
+        self.redraw()
 
 
 def main():
