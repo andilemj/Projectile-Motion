@@ -7,18 +7,21 @@ trajectory on a canvas.
 
 ## Running
 
-Requires Python 3.8+ with Tkinter (included in the standard python.org
-installers). No third-party dependencies.
+Requires Python 3.8+ with Tkinter. No third-party dependencies.
+
+On this Mac, double-click `Projectile Motion.command`, or run:
 
 ```bash
-python3 mainWindow.py
+~/.local/python3.12/bin/python3.12 mainWindow.py
 ```
 
-> **macOS note:** Apple's system `/usr/bin/python3` works but is built against
-> the deprecated Tcl/Tk 8.5.9 (from 2011), which Apple itself warns is
-> unstable. For best results install Python from
-> [python.org](https://www.python.org/downloads/macos/), which bundles a
-> current Tk 8.6.
+> **macOS note:** do NOT use Apple's system `/usr/bin/python3` — it is built
+> against Tcl/Tk 8.5.9 (from 2011), whose drawing engine is broken on modern
+> macOS: only buttons render, everything else stays blank. A standalone
+> Python 3.12 with a current Tk lives in `~/.local/python3.12` (from the
+> [python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+> project); alternatively install Python from
+> [python.org](https://www.python.org/downloads/macos/).
 
 ## Building an executable
 
