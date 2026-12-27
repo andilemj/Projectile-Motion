@@ -1,0 +1,33 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  physics:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported Python. GitHub's Ubuntu 26.04 runners start at
+          # 3.10, so this one stays on 24.04.
+          - python-version: "3.8"
+            os: ubuntu-24.04
+          - python-version: "3.15"
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the package and pytest
+        run: python -m pip install . pytest
+      - name: Check every module compiles
+        run: python -m compileall -q projectile_motion mainWindow.py
+      # The window tests skip themselves here: the runner has no display.
+      - name: Run the tests
+        run: python -m pytest -q

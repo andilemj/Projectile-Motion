@@ -17,3 +17,10 @@ replit_zip_error_log.txt
 # macOS metadata
 .DS_Store
 ._*
+
+# Packaging and test caches
+*.egg-info/
+.pytest_cache/
+
+# Claude Code per-machine settings
+.claude/settings.local.json
