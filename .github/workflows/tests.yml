@@ -7,13 +7,21 @@ on:
 
 jobs:
   physics:
-    runs-on: ubuntu-latest
+    name: Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.9", "3.13"]
+        include:
+          # Oldest supported Python. GitHub's Ubuntu 26.04 runners start at
+          # 3.10, so this one stays on 24.04.
+          - python-version: "3.8"
+            os: ubuntu-24.04
+          - python-version: "3.15"
+            os: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install the package and pytest
